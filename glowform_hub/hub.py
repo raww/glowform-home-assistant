@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DEFAULT_PORT = 8796
 MAX_BODY_BYTES = 48 * 1024 * 1024
 STATUS_ENTITY = "sensor.glowform_hub"
@@ -700,6 +700,8 @@ def main() -> None:
     tokens = TokenChecker(ha_token_check(core_api))
     srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(player, tokens))
     log(f"Glowform hub {VERSION} listening on {player.hub_url or f'port {port}'}")
+    if not supervisor.available:
+        log("No Supervisor token: can't publish sensor.glowform_hub or drive Home Assistant lamps.")
     player.resume_if_needed()
     player.publish_status()
 

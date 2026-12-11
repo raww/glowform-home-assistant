@@ -1,4 +1,5 @@
-"""Plays the per-light loops the Glowform app bakes, from one clock, on Twinkly, WLED and Home Assistant lamps.
+"""Plays the per-light loops the Glowform app bakes, from one clock, on Twinkly, WLED, pixel controllers
+(sACN, Art-Net, DDP) and Home Assistant lamps.
 
 Nothing in here imports Home Assistant: everything it needs from outside (HTTP to the lights, sending UDP,
 calling light services) goes through a `Backend`, so the engine can be tested on its own.
@@ -40,6 +41,76 @@ def ddp_packets(rgb: bytes) -> list[bytes]:
         end = min(len(rgb), offset + 1440)
         flags = 0x41 if end == len(rgb) else 0x40
         out.append(struct.pack(">BBBBIH", flags, 0, 0x01, 0x01, offset, end - offset) + rgb[offset:end])
+        offset = end
+    return out
+
+
+# Pixel controllers (sACN / Art-Net / DDP). Same layout as the app's PixelOutput: a pixel never
+# straddles two universes, and the light's start channel only moves the first universe.
+
+E131_CID = bytes([0x47, 0x6C, 0x6F, 0x77, 0x66, 0x6F, 0x72, 0x6D, 0x2D, 0x53, 0x63, 0x61, 0x6E, 0x00, 0x01, 0x01])
+PIXEL_PORTS = {"e131": 5568, "artnet": 6454, "ddp": 4048}
+
+
+def pixel_universe_slices(channels: bytes, cpp: int, universe: int, start_channel: int) -> list[tuple[int, bytes]]:
+    """Channel bytes split into (universe, data from channel 1) pairs."""
+    per_universe = 512 // cpp
+    first_capacity = max(0, (512 - (start_channel - 1)) // cpp)
+    slices: dict[int, bytearray] = {}
+    order: list[int] = []
+    for i in range(len(channels) // cpp):
+        if i < first_capacity:
+            u, ch = universe, start_channel + i * cpp
+        else:
+            rest = i - first_capacity
+            u, ch = universe + 1 + rest // per_universe, 1 + (rest % per_universe) * cpp
+        if u not in slices:
+            slices[u] = bytearray()
+            order.append(u)
+        buf = slices[u]
+        end = ch - 1 + cpp
+        if len(buf) < end:
+            buf.extend(bytes(end - len(buf)))
+        buf[ch - 1:end] = channels[i * cpp:(i + 1) * cpp]
+    return [(u, bytes(slices[u])) for u in order]
+
+
+def e131_packet(universe: int, data: bytes, sequence: int, priority: int = 200) -> bytes:
+    """One E1.31 (sACN) data packet: root, framing and DMP layers, DMX start code 0."""
+    data = data[:512]
+    total = 126 + len(data)
+
+    def flags_length(length: int) -> bytes:
+        return struct.pack(">H", 0x7000 | (length & 0x0FFF))
+
+    source = b"Glowform".ljust(64, b"\x00")
+    root = struct.pack(">HH", 0x0010, 0) + b"ASC-E1.17\x00\x00\x00" + flags_length(total - 16) + struct.pack(">I", 4) + E131_CID
+    framing = flags_length(total - 38) + struct.pack(">I", 2) + source + struct.pack(">BHBBH", priority, 0, sequence & 0xFF, 0, universe)
+    dmp = flags_length(total - 115) + bytes([0x02, 0xA1]) + struct.pack(">HHH", 0, 1, len(data) + 1) + b"\x00" + data
+    return root + framing + dmp
+
+
+def artdmx_packet(universe: int, data: bytes, sequence: int) -> bytes:
+    """One Art-Net ArtDmx packet; data padded to an even length of at least 2."""
+    data = data[:512]
+    if len(data) < 2:
+        data = data + bytes(2 - len(data))
+    if len(data) % 2:
+        data = data + b"\x00"
+    port = max(0, min(32767, universe))
+    return b"Art-Net\x00" + bytes([0x00, 0x50, 0, 14, sequence & 0xFF, 0, port & 0xFF, (port >> 8) & 0x7F]) + struct.pack(">H", len(data)) + data
+
+
+def ddp_offset_packets(channels: bytes, start_channel: int, rgbw: bool) -> list[bytes]:
+    """DDP packets from the light's start channel (DDP offsets are bytes), push flag on the last."""
+    out = []
+    base = max(0, start_channel - 1)
+    data_type = 0x1B if rgbw else 0x01
+    offset = 0
+    while offset < len(channels):
+        end = min(len(channels), offset + 1440)
+        flags = 0x41 if end == len(channels) else 0x40
+        out.append(struct.pack(">BBBBIH", flags, 0, data_type, 0x01, base + offset, end - offset) + channels[offset:end])
         offset = end
     return out
 
@@ -238,6 +309,51 @@ class WLEDLight(StrandLight):
             pass
 
 
+class PixelLight(StrandLight):
+    """A pixel controller over sACN, Art-Net or DDP. Its data is channel bytes, already in the
+    controller's colour order, so Glowform only splits them into packets."""
+
+    kind = "pixel"
+
+    def __init__(self, spec: dict[str, Any], frames: int):
+        cpp = int(spec.get("bytes_per_led") or 3)
+        if cpp not in (3, 4):
+            raise ValueError(f"{spec.get('name')}: bytes_per_led must be 3 or 4")
+        super().__init__(spec, frames, cpp)
+        self.protocol = str(spec.get("protocol") or "")
+        if self.protocol not in PIXEL_PORTS:
+            raise ValueError(f"{self.name}: unknown pixel protocol {self.protocol!r}")
+        self.universe = int(spec.get("universe") or (0 if self.protocol == "artnet" else 1))
+        self.start_channel = max(1, int(spec.get("start_channel") or 1))
+        self.port = int(spec.get("port") or PIXEL_PORTS[self.protocol])
+        self.sequence: dict[int, int] = {}
+
+    async def start(self, backend: Backend) -> None:
+        # No handshake to check: the address only has to resolve.
+        try:
+            await self.resolve(backend)
+            self.error = None
+        except Exception as exc:
+            self.error = f"Not reaching {self.name} ({exc.__class__.__name__})"
+
+    def _next_sequence(self, universe: int) -> int:
+        n = (self.sequence.get(universe, 0) + 1) & 0xFF
+        n = n or 1
+        self.sequence[universe] = n
+        return n
+
+    def packets(self, index: int) -> list[bytes] | None:
+        if self.ip is None:
+            return None
+        channels = self.frame(index)
+        if self.protocol == "ddp":
+            return ddp_offset_packets(channels, self.start_channel, self.bpl == 4)
+        slices = pixel_universe_slices(channels, self.bpl, self.universe, self.start_channel)
+        if self.protocol == "e131":
+            return [e131_packet(u, d, self._next_sequence(u)) for u, d in slices]
+        return [artdmx_packet(u, d, self._next_sequence(u)) for u, d in slices]
+
+
 class LampLight(Light):
     """A Home Assistant light entity: one colour per tick as [r, g, b, brightness], 0 = off."""
 
@@ -294,6 +410,8 @@ def build_lights(show: dict[str, Any]) -> list[Light]:
             lights.append(TwinklyLight(spec, frames))
         elif kind == "wled":
             lights.append(WLEDLight(spec, frames))
+        elif kind == "pixel":
+            lights.append(PixelLight(spec, frames))
         elif kind == "ha_light":
             lights.append(LampLight(spec, frames))
         else:

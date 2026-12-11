@@ -1,7 +1,7 @@
 # Glowform for Home Assistant
 
 Keeps your Glowform room effects playing with your phone closed. Home Assistant plays each room's
-effect on every light in it, Twinkly, WLED and your Home Assistant lamps together, in time, and starts
+effect on every light in it, Twinkly, WLED, pixel controllers and your Home Assistant lamps together, in time, and starts
 it again after a restart.
 
 It runs inside Home Assistant and answers on Home Assistant's own address with Home Assistant's own
@@ -52,6 +52,7 @@ automation:
 
 - **Twinkly**: real-time over UDP. Home Assistant needs to reach the light's address.
 - **WLED**: DDP over UDP port 4048.
+- **Pixel controllers**: sACN (E1.31), Art-Net or DDP, on the universe and start channel set in the app.
 - **Home Assistant lamps** (Hue, Zigbee, Matter and so on): through `light.turn_on`, about once a
   second with a smooth fade, timed so they keep up with the strands.
 

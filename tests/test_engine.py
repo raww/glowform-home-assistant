@@ -10,7 +10,11 @@ from custom_components.glowform.engine import (
     LampLight,
     Player,
     build_lights,
+    artdmx_packet,
+    ddp_offset_packets,
     ddp_packets,
+    e131_packet,
+    pixel_universe_slices,
     twinkly_v3_packets,
 )
 
@@ -151,3 +155,63 @@ async def test_unreachable_light_does_not_stop_the_others():
     assert not any(u[1] == 7777 for u in backend.udp)
     assert "Not reaching Tree" in (player.lights[0].error or "")
     await player.stop()
+
+
+def test_pixel_wire_formats_match_the_app():
+    # Same layout as PixelOutput: 170 RGB pixels per universe, start channel only moves the first.
+    slices = pixel_universe_slices(bytes([7]) * (100 * 3), 3, 1, 301)
+    assert [u for u, _ in slices] == [1, 2]
+    assert len(slices[0][1]) == 300 + 70 * 3 and slices[0][1][299] == 0 and slices[0][1][300] == 7
+    assert len(slices[1][1]) == 30 * 3
+
+    p = e131_packet(258, bytes([9]) * 510, 42)
+    assert len(p) == 126 + 510
+    assert p[4:16] == b"ASC-E1.17\x00\x00\x00"
+    assert int.from_bytes(p[16:18], "big") == 0x7000 | (len(p) - 16)
+    assert int.from_bytes(p[38:40], "big") == 0x7000 | (len(p) - 38)
+    assert int.from_bytes(p[115:117], "big") == 0x7000 | (len(p) - 115)
+    assert p[44:52] == b"Glowform" and p[108] == 200 and p[111] == 42
+    assert int.from_bytes(p[113:115], "big") == 258
+    assert int.from_bytes(p[123:125], "big") == 511 and p[125] == 0 and p[126] == 9
+
+    a = artdmx_packet(0x1234, bytes([1, 2, 3]), 7)
+    assert a[:8] == b"Art-Net\x00" and a[8:10] == bytes([0x00, 0x50]) and a[12] == 7
+    assert a[14] == 0x34 and a[15] == 0x12 and int.from_bytes(a[16:18], "big") == 4
+    assert a[18:] == bytes([1, 2, 3, 0])
+
+    d = ddp_offset_packets(bytes(600 * 3), 31, False)
+    assert [int.from_bytes(x[4:8], "big") for x in d] == [30, 30 + 1440]
+    assert [x[0] for x in d] == [0x40, 0x41]
+    assert ddp_offset_packets(bytes(4), 1, True)[0][2] == 0x1B
+
+
+class PacketBackend(FakeBackend):
+    def send_udp(self, ip, port, packets):
+        self.udp.append((ip, port, list(packets)))
+
+
+async def test_plays_pixel_controllers_universe_by_universe():
+    backend = PacketBackend()
+    player = Player(backend, lamp_hz=4.0)
+    frames = 4
+    await player.play({
+        "name": "Arches · Yard", "room": "Yard", "effect": "Arches", "fps": 20, "frames": frames,
+        "lights": [
+            {"kind": "pixel", "name": "Arches", "host": "10.0.0.7", "led_count": 200, "bytes_per_led": 3,
+             "protocol": "e131", "universe": 5, "start_channel": 1, "port": 5568,
+             "data": base64.b64encode(bytes(200 * 3 * frames)).decode()},
+            {"kind": "pixel", "name": "Roofline", "host": "10.0.0.8", "led_count": 10, "bytes_per_led": 4,
+             "protocol": "artnet", "universe": 0, "data": base64.b64encode(bytes(10 * 4 * frames)).decode()},
+        ],
+    })
+    await asyncio.sleep(0.4)
+    await player.stop()
+    sacn = [p for _, port, p in backend.udp if port == 5568]
+    assert sacn and [int.from_bytes(x[113:115], "big") for x in sacn[0]] == [5, 6]  # 200 pixels = 2 universes
+    seqs = [p[0][111] for p in sacn]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)  # every packet takes the next number
+    artnet = [p for _, port, p in backend.udp if port == 6454]
+    assert artnet and len(artnet[0]) == 1 and int.from_bytes(artnet[0][0][16:18], "big") == 40
+    with pytest.raises(ValueError):
+        build_lights({"frames": 1, "fps": 20, "lights": [{"kind": "pixel", "name": "x", "host": "10.0.0.2", "led_count": 1,
+                                                          "protocol": "dmx512", "data": base64.b64encode(bytes(3)).decode()}]})

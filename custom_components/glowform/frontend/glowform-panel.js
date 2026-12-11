@@ -65,7 +65,7 @@ class GlowformPanel extends HTMLElement {
     const lightRows = lights.length
       ? lights.map((l) => {
           const state = l.ok === false ? "bad" : l.ok === true ? "good" : "idle";
-          const kind = { twinkly: "Twinkly", wled: "WLED", ha_light: "Lamp" }[l.kind] || "";
+          const kind = { twinkly: "Twinkly", wled: "WLED", pixel: "Pixel controller", ha_light: "Lamp" }[l.kind] || "";
           return `<li><span class="dot ${state}"></span><span class="grow">${esc(l.name)}</span><span class="muted">${esc(l.problem || kind)}</span></li>`;
         }).join("")
       : `<li class="muted">No lights yet.</li>`;

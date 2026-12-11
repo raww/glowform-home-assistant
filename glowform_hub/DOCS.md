@@ -26,9 +26,13 @@ rest_command:
   glowform_play:
     url: "http://127.0.0.1:8796/api/play"
     method: post
+    headers:
+      Authorization: "Bearer {{ state_attr('sensor.glowform_hub', 'hub_key') }}"
   glowform_stop:
     url: "http://127.0.0.1:8796/api/stop"
     method: post
+    headers:
+      Authorization: "Bearer {{ state_attr('sensor.glowform_hub', 'hub_key') }}"
 ```
 
 Then call `rest_command.glowform_play` or `rest_command.glowform_stop` in any automation.
@@ -40,6 +44,10 @@ Then call `rest_command.glowform_play` or `rest_command.glowform_stop` in any au
 
 ## Security
 
-Requests from other devices must carry a Home Assistant access token, which the hub checks with
-Home Assistant. The app uses the token you already gave it. Requests from the Home Assistant
-machine itself are trusted.
+Every request must carry the hub's own key, which the hub makes on first start and shows as the
+`hub_key` attribute of `sensor.glowform_hub`. The app reads it through Home Assistant, so your Home
+Assistant token is never sent to the hub. To change the key, delete `hub_key` from the add-on's data
+and restart it.
+
+When the add-on stops, it hands every light back to what it was doing, and it picks the show up
+again when it starts.

@@ -128,9 +128,9 @@ class RecordingSender:
         self.sent = []
         self.lock = threading.Lock()
 
-    def send(self, host, port, packets):
+    def send(self, ip, port, packets):
         with self.lock:
-            self.sent.append((host, port, packets))
+            self.sent.append((ip, port, packets))
 
 
 def b64(data: bytes) -> str:
@@ -279,16 +279,39 @@ def test_resumes_after_restart(tmp_path):
         wl.close()
 
 
-def test_http_api_requires_a_home_assistant_token(tmp_path):
+def test_an_unresolvable_light_never_stalls_the_others(tmp_path, monkeypatch):
+    calls = []
+
+    def slow_lookup(host):
+        calls.append(host)
+        time.sleep(0.5)
+        raise OSError("no such host")
+
+    monkeypatch.setattr(hub.socket, "gethostbyname", slow_lookup)
+    sender = RecordingSender()
+    player = hub.Player(tmp_path, FakeSupervisor(), {}, sender)
+    player.load_show({"name": "Snow", "fps": 20, "frames": 4, "lights": [
+        {"kind": "wled", "name": "Good", "host": "127.0.0.1:9", "led_count": 2, "data": b64(bytes(24))},
+        {"kind": "wled", "name": "Missing", "host": "wled-window.local", "led_count": 2, "data": b64(bytes(24))},
+    ]})
+    player.play()
+    time.sleep(0.6)
+    good = [s for s in sender.sent if s[0] == "127.0.0.1"]
+    player.stop()
+    assert len(good) >= 8  # ~20 fps despite the other light's lookups
+    assert all(s[0] == "127.0.0.1" for s in sender.sent)
+
+
+def test_http_api_needs_the_hub_key(tmp_path):
     sup, sender = FakeSupervisor(), RecordingSender()
     player = hub.Player(tmp_path, sup, {}, sender)
-    seen = []
+    key = hub.load_hub_key(tmp_path)
+    assert hub.load_hub_key(tmp_path) == key and len(key) >= 32  # stable across restarts
+    player.hub_key = key
+    player.publish_status()
+    assert sup.states["sensor.glowform_hub"][1]["hub_key"] == key  # how the app gets it
 
-    def check(token):
-        seen.append(token)
-        return token == "good"
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), hub.make_handler(player, hub.TokenChecker(check)))
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), hub.make_handler(player, key))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_address[1]}"
 
@@ -305,29 +328,27 @@ def test_http_api_requires_a_home_assistant_token(tmp_path):
             return e.code, json.loads(e.read())
 
     try:
-        assert call("/api/health")[1]["app"] == "glowform-hub"
-        # Calls from this machine are Home Assistant itself (rest_command), so they're trusted.
-        assert call("/api/status")[0] == 200
-        # Everyone else needs a token Home Assistant accepts.
-        handler = hub.make_handler(player, hub.TokenChecker(check))
-        remote = type("Remote", (handler,), {})
-        remote.address_string = lambda self: "192.168.1.20"
-        orig = remote.__init__
-
-        def init(self, request, client_address, server):
-            orig(self, request, ("192.168.1.20", client_address[1]), server)
-
-        remote.__init__ = init
-        srv2 = ThreadingHTTPServer(("127.0.0.1", 0), remote)
-        threading.Thread(target=srv2.serve_forever, daemon=True).start()
-        base = f"http://127.0.0.1:{srv2.server_address[1]}"
+        assert call("/api/health")[1]["app"] == "glowform-hub"  # discovery needs no key
+        assert call("/api/status")[0] == 401  # not even from this machine
         assert call("/api/stop", {})[0] == 401
-        assert call("/api/stop", {}, token="bad")[0] == 401
-        status, body = call("/api/stop", {}, token="good")
+        assert call("/api/stop", {}, token="wrong")[0] == 401
+        status, body = call("/api/stop", {}, token=key)
         assert status == 200 and body["playing"] is False
-        call("/api/status", token="good")
-        assert seen.count("good") == 1  # a good token is remembered for a while
-        assert call("/api/play", {}, token="good")[0] == 400  # nothing uploaded yet
-        srv2.shutdown()
+        assert call("/api/play", {}, token=key)[0] == 400  # nothing uploaded yet
     finally:
         srv.shutdown()
+
+
+def test_status_names_the_show_that_is_actually_playing(tmp_path):
+    wl = FakeWLED()
+    try:
+        player = hub.Player(tmp_path, FakeSupervisor(), {}, RecordingSender())
+        light = {"kind": "wled", "name": "Strip", "host": wl.host, "led_count": 1, "data": b64(bytes(3))}
+        player.load_show({"name": "A", "fps": 10, "frames": 1, "lights": [light]})
+        player.play()
+        player.load_show({"name": "B", "fps": 10, "frames": 1, "lights": [light]})
+        assert player.status()["show"] == "A"
+        player.stop()
+        assert player.status()["show"] == "B"
+    finally:
+        wl.close()

@@ -12,11 +12,11 @@ Pure standard library so it starts fast inside any Home Assistant OS container.
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import os
 import socket
-import ssl
+import secrets
+import signal
 import struct
 import threading
 import time
@@ -24,9 +24,9 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 DEFAULT_PORT = 8796
 MAX_BODY_BYTES = 48 * 1024 * 1024
 STATUS_ENTITY = "sensor.glowform_hub"
@@ -86,16 +86,6 @@ class Supervisor:
     def set_state(self, entity_id: str, state: str, attributes: dict[str, Any]) -> None:
         self.request(f"core/api/states/{entity_id}", "POST", {"state": state, "attributes": attributes})
 
-    def core_api_base(self) -> str:
-        """Where Home Assistant's own API answers on this machine, to check a person's token."""
-        try:
-            info = self.request("core/info").get("data", {})
-            port = int(info.get("port") or 8123)
-            scheme = "https" if info.get("ssl") else "http"
-            return f"{scheme}://127.0.0.1:{port}/api/"
-        except Exception:
-            return "http://127.0.0.1:8123/api/"
-
     def lan_address(self) -> str | None:
         """The host's address on the home network, so the app can find the hub."""
         try:
@@ -123,52 +113,19 @@ def guess_lan_address() -> str | None:
         sock.close()
 
 
-class TokenChecker:
-    """Accepts a request when it carries a Home Assistant access token that Home Assistant accepts.
-
-    The app already holds the person's long-lived token, so no extra pairing step is needed.
-    Good answers are remembered for ten minutes; the token itself is never stored.
-    """
-
-    def __init__(self, check: Callable[[str], bool], ttl: float = 600.0):
-        self.check = check
-        self.ttl = ttl
-        self.ok: dict[str, float] = {}
-        self.lock = threading.Lock()
-
-    def allows(self, token: str) -> bool:
-        if not token:
-            return False
-        key = hashlib.sha256(token.encode()).hexdigest()
-        now = time.monotonic()
-        with self.lock:
-            if self.ok.get(key, 0) > now:
-                return True
-        good = False
-        try:
-            good = self.check(token)
-        except Exception:
-            good = False
-        if good:
-            with self.lock:
-                self.ok[key] = now + self.ttl
-        return good
-
-
-def ha_token_check(api_base_getter: Callable[[], str]) -> Callable[[str], bool]:
-    insecure = ssl.create_default_context()
-    insecure.check_hostname = False
-    insecure.verify_mode = ssl.CERT_NONE  # loopback only: Home Assistant's own certificate won't name 127.0.0.1
-
-    def check(token: str) -> bool:
-        req = urllib.request.Request(api_base_getter(), headers={"Authorization": f"Bearer {token}"})
-        try:
-            with urllib.request.urlopen(req, timeout=4.0, context=insecure) as resp:
-                return resp.status == 200
-        except urllib.error.HTTPError:
-            return False
-
-    return check
+def load_hub_key(directory: Path) -> str:
+    """The hub's own key. The app reads it from sensor.glowform_hub (any Home Assistant user can) and
+    sends it with each request, so the person's Home Assistant token never leaves Home Assistant."""
+    path = directory / "hub_key"
+    try:
+        key = path.read_text().strip()
+        if len(key) >= 32:
+            return key
+    except OSError:
+        pass
+    key = secrets.token_urlsafe(32)
+    path.write_text(key)
+    return key
 
 
 # ---------------------------------------------------------------------------
@@ -198,15 +155,18 @@ def twinkly_v3_packets(token: bytes, frame: bytes) -> list[bytes]:
 class UDPSender:
     def __init__(self) -> None:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.addresses: dict[str, str] = {}
 
-    def send(self, host: str, port: int, packets: list[bytes]) -> None:
-        ip = self.addresses.get(host)
-        if ip is None:
-            ip = socket.gethostbyname(host)
-            self.addresses[host] = ip
+    def send(self, ip: str, port: int, packets: list[bytes]) -> None:
         for packet in packets:
             self.sock.sendto(packet, (ip, port))
+
+
+def is_ipv4(host: str) -> bool:
+    try:
+        socket.inet_aton(host)
+        return host.count(".") == 3
+    except OSError:
+        return False
 
 
 def http_json(url: str, payload: Any = None, token: str | None = None, timeout: float = 3.0) -> Any:
@@ -248,6 +208,9 @@ class StrandLight(Light):
         if not self.http_host or "/" in self.http_host or " " in self.http_host or "@" in self.http_host:
             raise ValueError(f"{self.name}: bad host")
         self.host = self.http_host.split(":")[0]
+        # Names are looked up by the light's own background thread, never in the shared frame loop,
+        # so one light that won't resolve can't stall the others.
+        self.ip: str | None = self.host if is_ipv4(self.host) else None
         self.led_count = int(spec["led_count"])
         self.bpl = bytes_per_led
         self.frame_size = self.led_count * self.bpl
@@ -255,6 +218,10 @@ class StrandLight(Light):
         if self.led_count <= 0 or len(self.data) != self.frame_size * frames:
             raise ValueError(f"{self.name}: expected {self.frame_size * frames} bytes, got {len(self.data)}")
         self.stop_event = threading.Event()
+
+    def resolve(self) -> None:
+        if self.ip is None:
+            self.ip = socket.gethostbyname(self.host)
 
     def frame(self, index: int) -> bytes:
         o = (index % self.frames) * self.frame_size
@@ -315,6 +282,7 @@ class TwinklyLight(StrandLight):
     def _keepalive(self) -> None:
         while not self.stop_event.is_set():
             try:
+                self.resolve()
                 self.ensure_realtime()
                 self.error = None
             except Exception as exc:  # unreachable, rebooting, or a refused login
@@ -325,7 +293,7 @@ class TwinklyLight(StrandLight):
 
     def packets(self, index: int) -> list[bytes] | None:
         token = self.token
-        if token is None or len(token) != 8:
+        if token is None or len(token) != 8 or self.ip is None:
             return None
         return twinkly_v3_packets(token, self.frame(index))
 
@@ -358,6 +326,7 @@ class WLEDLight(StrandLight):
         first = True
         while not self.stop_event.is_set():
             try:
+                self.resolve()
                 if first:
                     http_json(f"{self.base}/state", {"on": True, "lor": 0})
                     first = False
@@ -369,6 +338,8 @@ class WLEDLight(StrandLight):
             self.stop_event.wait(20.0)
 
     def packets(self, index: int) -> list[bytes] | None:
+        if self.ip is None:
+            return None
         return ddp_packets(self.frame(index))
 
     def stop(self) -> None:
@@ -451,11 +422,13 @@ class Player:
         self.sender = sender or UDPSender()
         self.lock = threading.Lock()
         self.show: dict[str, Any] | None = None
+        self.playing_show: dict[str, Any] | None = None
         self.lights: list[Light] = []
         self.stop_event = threading.Event()
         self.threads: list[threading.Thread] = []
         self.started_at: float | None = None
         self.hub_url: str | None = None
+        self.hub_key: str | None = None
         self._load()
 
     # Persistence: the last show and whether it was playing survive restarts of the add-on or HA.
@@ -509,6 +482,7 @@ class Player:
             if lamps:
                 self.threads.append(threading.Thread(target=self._lamp_loop, args=(lamps, fps, self.stop_event), daemon=True))
             self.started_at = time.monotonic()
+            self.playing_show = self.show
             for t in self.threads:
                 t.start()
             self._save_state(True)
@@ -520,6 +494,11 @@ class Player:
             self._save_state(False)
         self.publish_status()
 
+    def shutdown(self) -> None:
+        """The add-on is stopping: give the lights back, but remember to resume on the next start."""
+        with self.lock:
+            self._stop_locked()
+
     def _stop_locked(self) -> None:
         self.stop_event.set()
         for t in self.threads:
@@ -529,6 +508,7 @@ class Player:
             light.stop()
         self.lights = []
         self.started_at = None
+        self.playing_show = None
 
     def _strand_loop(self, strands: list[StrandLight], fps: float, stop: threading.Event) -> None:
         t0 = time.monotonic()
@@ -539,7 +519,7 @@ class Player:
                 packets = strand.packets(index)
                 if packets:
                     try:
-                        self.sender.send(strand.host, strand.port, packets)
+                        self.sender.send(strand.ip, strand.port, packets)
                     except OSError as exc:
                         strand.error = f"Not reaching {strand.name} ({exc.__class__.__name__})"
             # Stay on the wall clock: a slow tick skips ahead instead of drifting out of step.
@@ -565,7 +545,7 @@ class Player:
             stop.wait(1.0 / hz)
 
     def status(self) -> dict[str, Any]:
-        show = self.show or {}
+        show = self.playing_show or self.show or {}
         return {
             "version": VERSION,
             "playing": self.playing,
@@ -588,6 +568,7 @@ class Player:
                 "friendly_name": "Glowform hub",
                 "icon": "mdi:string-lights",
                 "hub_url": s["hub_url"],
+                "hub_key": self.hub_key,
                 "show": s["show"],
                 "room": s["room"],
                 "lights": [l["name"] for l in s["lights"]],
@@ -602,7 +583,7 @@ class Player:
 # HTTP API
 # ---------------------------------------------------------------------------
 
-def make_handler(player: Player, tokens: TokenChecker):
+def make_handler(player: Player, hub_key: str):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"GlowformHub/{VERSION}"
 
@@ -618,14 +599,11 @@ def make_handler(player: Player, tokens: TokenChecker):
             self.wfile.write(raw)
 
         def _authorised(self) -> bool:
-            # Home Assistant itself (rest_command, automations) calls from this machine.
-            if self.client_address[0] in ("127.0.0.1", "::1"):
-                return True
             header = self.headers.get("Authorization", "")
-            token = header[7:].strip() if header.lower().startswith("bearer ") else ""
-            if tokens.allows(token):
+            given = header[7:].strip() if header.lower().startswith("bearer ") else ""
+            if given and secrets.compare_digest(given.encode(), hub_key.encode()):
                 return True
-            self._send(401, {"error": "Send a Home Assistant access token as 'Authorization: Bearer …'."})
+            self._send(401, {"error": "Send the hub key from sensor.glowform_hub as 'Authorization: Bearer …'."})
             return False
 
         def _body(self) -> dict[str, Any] | None:
@@ -688,17 +666,9 @@ def main() -> None:
     port = int(options.get("port", DEFAULT_PORT))
     ip = supervisor.lan_address() if supervisor.available else guess_lan_address()
     player.hub_url = f"http://{ip}:{port}" if ip else None
+    player.hub_key = load_hub_key(directory)
 
-    api_base = {"url": None}
-
-    def core_api() -> str:
-        if api_base["url"] is None:
-            api_base["url"] = supervisor.core_api_base() if supervisor.available else os.environ.get(
-                "GLOWFORM_HA_API", "http://127.0.0.1:8123/api/")
-        return api_base["url"]
-
-    tokens = TokenChecker(ha_token_check(core_api))
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(player, tokens))
+    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(player, player.hub_key))
     log(f"Glowform hub {VERSION} listening on {player.hub_url or f'port {port}'}")
     if not supervisor.available:
         log("No Supervisor token: can't publish sensor.glowform_hub or drive Home Assistant lamps.")
@@ -711,11 +681,18 @@ def main() -> None:
             time.sleep(60)
             player.publish_status()
 
+    def on_sigterm(*_: Any) -> None:
+        raise SystemExit(0)  # the Supervisor stops add-ons with SIGTERM
+
+    signal.signal(signal.SIGTERM, on_sigterm)
     threading.Thread(target=heartbeat, daemon=True).start()
     try:
         srv.serve_forever()
-    except KeyboardInterrupt:
-        player.stop()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        log("Stopping: handing the lights back")
+        player.shutdown()
         srv.server_close()
 
 

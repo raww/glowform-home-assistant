@@ -1,6 +1,6 @@
 name: "Glowform Hub"
 description: "Keeps Glowform room effects playing across Twinkly, WLED and Home Assistant lights with your phone closed. Local only."
-version: "0.2.1"
+version: "0.3.0"
 slug: "glowform_hub"
 url: "https://github.com/raww/glowform-home-assistant"
 init: false

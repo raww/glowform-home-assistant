@@ -118,7 +118,7 @@ class GlowformHub:
         show = await self.hass.async_add_executor_job(self.library.load, sid)
         if show is None:
             raise ValueError("That show isn't saved here any more.")
-        if any(l.get("kind") in ("twinkly", "wled") for l in show.get("lights") or []):
+        if any(l.get("kind") in ("twinkly", "wled", "pixel") for l in show.get("lights") or []):
             await self.backend.ensure_open()
         await self.player.play(show)
         self.current = sid

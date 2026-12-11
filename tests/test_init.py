@@ -16,7 +16,8 @@ from .test_engine import FakeBackend
 
 def lamp_show(effect="Rainbow", room="Living Room"):
     colours = bytes([255, 0, 0, 200, 0, 0, 255, 200])
-    return {"name": f"{effect} · {room}", "effect": effect, "room": room, "fps": 20, "frames": 2,
+    # Like the app: the effect's title as "name", its id as "effect".
+    return {"name": effect, "effect": effect.lower().replace(" ", "_"), "room": room, "fps": 20, "frames": 2,
             "lights": [{"kind": "ha_light", "name": "Lamp", "entity_id": "light.lamp", "data": base64.b64encode(colours).decode()}]}
 
 
@@ -89,6 +90,23 @@ async def test_app_saves_and_plays_a_show(hass: HomeAssistant, hass_client):
     assert await hass.config_entries.async_unload(entry.entry_id)
     resp = await client.get("/api/glowform/status")
     assert resp.status == 503
+
+
+async def test_only_admins_change_saved_shows(hass: HomeAssistant, hass_client, hass_admin_user):
+    await setup(hass)
+    hass_admin_user.groups = []  # now an ordinary user
+    client = await hass_client()
+    resp = await client.post("/api/glowform/show", json=lamp_show())
+    assert resp.status == 403
+    assert (await client.get("/api/glowform/status")).status == 200
+
+
+def test_show_ids_keep_rooms_apart():
+    from custom_components.glowform.library import show_id
+    a = show_id({"room": "リビング", "effect": "rainbow"})
+    b = show_id({"room": "寝室", "effect": "rainbow"})
+    assert a != b and a.startswith("rainbow-")
+    assert show_id({"room": "Living Room", "effect": "rainbow"}) == show_id({"room": "Living Room", "effect": "rainbow"})
 
 
 async def test_needs_a_home_assistant_login(hass: HomeAssistant, aiohttp_client, hass_client_no_auth):

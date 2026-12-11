@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -12,10 +13,12 @@ from .const import MAX_SHOWS
 
 
 def show_id(show: dict[str, Any]) -> str:
-    """Same room and effect → same id, so saving an effect again replaces it."""
-    raw = f"{show.get('room') or 'room'}-{show.get('effect') or show.get('name') or 'show'}".lower()
-    slug = re.sub(r"[^a-z0-9]+", "-", raw).strip("-")
-    return slug[:64] or "show"
+    """Same room and effect → same id, so saving an effect again replaces it. The short hash keeps
+    rooms apart whose names have no letters the slug keeps (リビング and 寝室)."""
+    key = f"{show.get('room') or 'room'}-{show.get('effect') or show.get('name') or 'show'}"
+    slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:48].strip("-")
+    digest = hashlib.sha1(key.encode()).hexdigest()[:6]
+    return f"{slug}-{digest}" if slug else f"show-{digest}"
 
 
 def display_name(meta: dict[str, Any]) -> str:
@@ -90,10 +93,12 @@ class ShowLibrary:
             meta = {
                 "id": show.get("id") or path.stem,
                 "name": show.get("name"),
-                "effect": show.get("effect"),
+                # The app sends the effect's title as "name" and its id as "effect": show the title.
+                "effect": show.get("name") or show.get("effect"),
+                "effect_id": show.get("effect"),
                 "room": show.get("room"),
                 "saved_at": show.get("saved_at", 0),
-                "lights": [l.get("name") for l in show.get("lights") or []],
+                "lights": [l.get("name") or "Light" for l in show.get("lights") or []],
             }
             meta["title"] = display_name(meta)
             out.append(meta)

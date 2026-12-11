@@ -9,7 +9,7 @@ from typing import Any
 
 from aiohttp import web
 
-from homeassistant.components.http import HomeAssistantView
+from homeassistant.components.http import KEY_HASS_USER, HomeAssistantView
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN, MAX_SHOW_BYTES
@@ -18,6 +18,15 @@ from .const import DOMAIN, MAX_SHOW_BYTES
 def _hub(request: web.Request):
     hass: HomeAssistant = request.app["hass"]
     return hass.data.get(DOMAIN)
+
+
+def _admin_only(request: web.Request) -> web.Response | None:
+    """Saving or deleting a show makes Home Assistant talk to the addresses in it: admins only."""
+    user = request.get(KEY_HASS_USER)
+    if user is None or not user.is_admin:
+        return web.json_response({"error": "Only a Home Assistant admin can change saved shows."},
+                                 status=HTTPStatus.FORBIDDEN)
+    return None
 
 
 def _not_set_up() -> web.Response:
@@ -61,6 +70,8 @@ class ShowView(HomeAssistantView):
         hub = _hub(request)
         if hub is None:
             return _not_set_up()
+        if (refused := _admin_only(request)) is not None:
+            return refused
         body = await _json_body(request)
         if isinstance(body, web.Response):
             return body
@@ -111,6 +122,8 @@ class DeleteShowView(HomeAssistantView):
         hub = _hub(request)
         if hub is None:
             return _not_set_up()
+        if (refused := _admin_only(request)) is not None:
+            return refused
         await hub.delete(show_id)
         return web.json_response(hub.status())
 

@@ -1,0 +1,14 @@
+{
+  "domain": "glowform",
+  "name": "Glowform",
+  "codeowners": ["@raww"],
+  "config_flow": true,
+  "dependencies": ["http", "frontend", "panel_custom"],
+  "documentation": "https://github.com/raww/glowform-home-assistant",
+  "integration_type": "hub",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/raww/glowform-home-assistant/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.4.0"
+}

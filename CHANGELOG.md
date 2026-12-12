@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.4.1
+- Published as a GitHub release with one zip, so HACS installs every file at once. A partial download could leave out `switch.py`, and then Glowform failed to set up with "No module named custom_components.glowform.switch".
+
 ## 0.4.0
 - Glowform is now a Home Assistant integration (install with HACS), replacing the Glowform Hub add-on.
   It runs on Home Assistant's own address and sign-in: no port, no hub key, nothing to discover.

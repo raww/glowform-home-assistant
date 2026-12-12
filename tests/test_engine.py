@@ -199,19 +199,24 @@ async def test_plays_pixel_controllers_universe_by_universe():
         "lights": [
             {"kind": "pixel", "name": "Arches", "host": "10.0.0.7", "led_count": 200, "bytes_per_led": 3,
              "protocol": "e131", "universe": 5, "start_channel": 1, "port": 5568,
-             "data": base64.b64encode(bytes(200 * 3 * frames)).decode()},
+             "data": base64.b64encode(bytes([7]) * (200 * 3 * frames)).decode()},
             {"kind": "pixel", "name": "Roofline", "host": "10.0.0.8", "led_count": 10, "bytes_per_led": 4,
-             "protocol": "artnet", "universe": 0, "data": base64.b64encode(bytes(10 * 4 * frames)).decode()},
+             "protocol": "artnet", "universe": 0, "data": base64.b64encode(bytes([9]) * (10 * 4 * frames)).decode()},
         ],
     })
     await asyncio.sleep(0.4)
     await player.stop()
     sacn = [p for _, port, p in backend.udp if port == 5568]
     assert sacn and [int.from_bytes(x[113:115], "big") for x in sacn[0]] == [5, 6]  # 200 pixels = 2 universes
+    assert any(sacn[0][0][126:])  # the show's own frames are lit
     seqs = [p[0][111] for p in sacn]
     assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)  # every packet takes the next number
     artnet = [p for _, port, p in backend.udp if port == 6454]
     assert artnet and len(artnet[0]) == 1 and int.from_bytes(artnet[0][0][16:18], "big") == 40
+    # Stopping ends every universe on a dark frame, so controllers don't hold the last look.
+    last_sacn, last_artnet = sacn[-1], artnet[-1]
+    assert [int.from_bytes(x[113:115], "big") for x in last_sacn] == [5, 6]
+    assert all(not any(x[126:]) for x in last_sacn) and not any(last_artnet[0][18:])
     with pytest.raises(ValueError):
         build_lights({"frames": 1, "fps": 20, "lights": [{"kind": "pixel", "name": "x", "host": "10.0.0.2", "led_count": 1,
                                                           "protocol": "dmx512", "data": base64.b64encode(bytes(3)).decode()}]})

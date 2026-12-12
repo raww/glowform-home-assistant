@@ -8,3 +8,4 @@
 - Keeps up to 12 saved shows, one per room and effect.
 - Twinkly sets are checked every second, so a show comes back fast when another app signs in to the light.
 - A pixel controller that can't be found yet (still booting, or a .local name) is tried again every 20 s.
+- Stopping a show ends each pixel controller on a dark frame, so it doesn't hold the last look.

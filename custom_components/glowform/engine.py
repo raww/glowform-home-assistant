@@ -347,7 +347,15 @@ class PixelLight(StrandLight):
             await asyncio.sleep(self.check_seconds)
 
     async def stop(self, backend: Backend) -> None:
+        # A pixel controller holds the last frame it got and has no show of its own to go back
+        # to, so end on one dark frame per universe (the frame loop has stopped by now).
         await self._cancel_task()
+        if self.ip is None:
+            return
+        try:
+            backend.send_udp(self.ip, self.port, self._packets_for(bytes(self.frame_size)))
+        except Exception:
+            pass
 
     def _next_sequence(self, universe: int) -> int:
         n = (self.sequence.get(universe, 0) + 1) & 0xFF
@@ -358,7 +366,9 @@ class PixelLight(StrandLight):
     def packets(self, index: int) -> list[bytes] | None:
         if self.ip is None:
             return None
-        channels = self.frame(index)
+        return self._packets_for(self.frame(index))
+
+    def _packets_for(self, channels: bytes) -> list[bytes]:
         if self.protocol == "ddp":
             return ddp_offset_packets(channels, self.start_channel, self.bpl == 4)
         slices = pixel_universe_slices(channels, self.bpl, self.universe, self.start_channel)

@@ -195,7 +195,7 @@ class StrandLight(Light):
 class TwinklyLight(StrandLight):
     kind = "twinkly"
     port = 7777
-    keepalive_seconds = 3.0
+    keepalive_seconds = 1.0  # a Twinkly takes one login at a time: win it back fast when another app signs in
 
     def __init__(self, spec: dict[str, Any], frames: int):
         super().__init__(spec, frames, int(spec.get("bytes_per_led", 3)))
@@ -314,6 +314,7 @@ class PixelLight(StrandLight):
     controller's colour order, so Glowform only splits them into packets."""
 
     kind = "pixel"
+    check_seconds = 20.0
 
     def __init__(self, spec: dict[str, Any], frames: int):
         cpp = int(spec.get("bytes_per_led") or 3)
@@ -329,12 +330,24 @@ class PixelLight(StrandLight):
         self.sequence: dict[int, int] = {}
 
     async def start(self, backend: Backend) -> None:
-        # No handshake to check: the address only has to resolve.
-        try:
-            await self.resolve(backend)
-            self.error = None
-        except Exception as exc:
-            self.error = f"Not reaching {self.name} ({exc.__class__.__name__})"
+        self.task = asyncio.create_task(self._resolve_until_found(backend), name=f"glowform-pixel-{self.host}")
+
+    async def _resolve_until_found(self, backend: Backend) -> None:
+        # No handshake to check: the address only has to resolve. A controller still booting,
+        # or a .local name mDNS can't answer yet, is tried again rather than left dark all show.
+        while True:
+            try:
+                await self.resolve(backend)
+                self.error = None
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.error = f"Not reaching {self.name} ({exc.__class__.__name__})"
+            await asyncio.sleep(self.check_seconds)
+
+    async def stop(self, backend: Backend) -> None:
+        await self._cancel_task()
 
     def _next_sequence(self, universe: int) -> int:
         n = (self.sequence.get(universe, 0) + 1) & 0xFF

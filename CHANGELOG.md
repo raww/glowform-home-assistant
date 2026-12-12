@@ -6,3 +6,5 @@
 - Glowform panel in the sidebar, `switch.glowform_show` and `select.glowform_saved_show`.
 - Plays pixel controllers over sACN (E1.31), Art-Net and DDP.
 - Keeps up to 12 saved shows, one per room and effect.
+- Twinkly sets are checked every second, so a show comes back fast when another app signs in to the light.
+- A pixel controller that can't be found yet (still booting, or a .local name) is tried again every 20 s.

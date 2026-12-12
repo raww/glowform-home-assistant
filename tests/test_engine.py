@@ -215,3 +215,25 @@ async def test_plays_pixel_controllers_universe_by_universe():
     with pytest.raises(ValueError):
         build_lights({"frames": 1, "fps": 20, "lights": [{"kind": "pixel", "name": "x", "host": "10.0.0.2", "led_count": 1,
                                                           "protocol": "dmx512", "data": base64.b64encode(bytes(3)).decode()}]})
+
+
+async def test_pixel_controller_that_cannot_be_found_yet_is_tried_again():
+    class SlowName(PacketBackend):
+        tries = 0
+
+        async def resolve(self, host):
+            self.tries += 1
+            if self.tries < 3:
+                raise OSError("mDNS has no answer yet")
+            return "10.0.0.9"
+
+    backend = SlowName()
+    light = build_lights({"frames": 1, "fps": 20, "lights": [
+        {"kind": "pixel", "name": "Arches", "host": "arches.local", "led_count": 1, "bytes_per_led": 3,
+         "protocol": "ddp", "data": base64.b64encode(bytes(3)).decode()}]})[0]
+    light.check_seconds = 0.01
+    await light.start(backend)
+    await asyncio.sleep(0.1)
+    assert backend.tries == 3 and light.ip == "10.0.0.9" and light.error is None
+    assert light.task.done()  # found, so it stops trying
+    await light.stop(backend)

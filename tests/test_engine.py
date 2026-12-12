@@ -15,6 +15,7 @@ from custom_components.glowform.engine import (
     ddp_packets,
     e131_packet,
     pixel_universe_slices,
+    twinkly_packets,
     twinkly_v3_packets,
 )
 
@@ -136,6 +137,58 @@ async def test_twinkly_logs_in_again_when_another_app_takes_the_token():
     await asyncio.sleep(3.2)  # first keepalive waits the full 3 s
     assert backend.logins >= 2 and backend.mode == "rt"
     assert player.lights[0].error is None
+    await player.stop()
+
+
+def test_twinkly_frames_follow_the_firmware():
+    token = b"ABCDEFGH"
+    frame = bytes(range(250)) * 16  # 1000 RGBW LEDs, 4000 bytes
+    # Gen I: one datagram, token then the LED count (one byte) then the frame.
+    v1 = twinkly_packets(1, token, bytes(300), 100)
+    assert v1 == [b"\x01" + token + bytes([100]) + bytes(300)]
+    # Gen II before 2.4.14: one datagram, token then a zero byte.
+    v2 = twinkly_packets(2, token, bytes(300), 100)
+    assert v2 == [b"\x02" + token + b"\x00" + bytes(300)]
+    # Since 2.4.14: 900-byte fragments, numbered from 0, whatever the bytes per LED.
+    v3 = twinkly_packets(3, token, frame, 1000)
+    assert [len(p) - 12 for p in v3] == [900, 900, 900, 900, 400]
+    assert [p[11] for p in v3] == [0, 1, 2, 3, 4]
+    assert b"".join(p[12:] for p in v3) == frame
+
+
+def test_twinkly_udp_version_comes_from_the_show():
+    old = show(lamp=False)
+    old["lights"] = old["lights"][:1]
+    assert build_lights(old)[0].udp_version == 3  # shows from older apps leave it out
+    old["lights"][0]["udp_version"] = 1
+    light = build_lights(old)[0]
+    light.token, light.ip = b"ABCDEFGH", "10.0.0.5"
+    assert light.packets(0)[0][:10] == b"\x01ABCDEFGH\x02"
+    old["lights"][0]["udp_version"] = 7
+    with pytest.raises(ValueError):
+        build_lights(old)
+    old["lights"][0]["udp_version"] = 3
+    old["lights"][0]["bytes_per_led"] = 5
+    with pytest.raises(ValueError):
+        build_lights(old)
+
+
+async def test_twinkly_says_when_something_keeps_signing_in():
+    backend = FakeBackend()
+    player = Player(backend)
+    tree = show(lamp=False)
+    tree["lights"] = tree["lights"][:1]
+    await player.play(tree)
+    light = player.lights[0]
+    light.keepalive_seconds = 0.05
+    await asyncio.sleep(1.2)  # the first upkeep sleeps the full second
+    assert light.status()["problem"] is None
+    for _ in range(2):  # Home Assistant's own Twinkly integration logs in, twice
+        backend.revoke()
+        await asyncio.sleep(0.3)
+    status = light.status()
+    assert status["ok"] is True and backend.mode == "rt"
+    assert "keeps signing in to Tree" in status["problem"]
     await player.stop()
 
 

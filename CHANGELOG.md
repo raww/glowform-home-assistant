@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2
+- Older Twinkly firmware plays shows: Gen I sets and Gen II sets before firmware 2.4.14 get the real-time frames they take (the app now asks each light which it takes). Shows saved by older apps keep working as before.
+- The panel says when something else keeps signing in to a Twinkly set (such as Home Assistant's own Twinkly integration), since the set pauses each time.
+
 ## 0.4.1
 - Version bump so HACS offers a fresh download. If setup failed with "No module named custom_components.glowform.switch", the earlier download was incomplete: redownload in HACS and restart.
 

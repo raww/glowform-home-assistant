@@ -60,7 +60,7 @@ class GlowformPanel extends HTMLElement {
     const playing = !!s?.playing;
     const shows = s?.shows || [];
     const lights = s?.lights || [];
-    const problems = lights.filter((l) => l.problem);
+    const problems = lights.filter((l) => l.ok === false);
 
     const lightRows = lights.length
       ? lights.map((l) => {

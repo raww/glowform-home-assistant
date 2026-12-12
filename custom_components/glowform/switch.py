@@ -32,7 +32,7 @@ class GlowformShowSwitch(GlowformEntity, SwitchEntity):
             "show": s["title"],
             "room": s["room"],
             "lights": [l["name"] for l in s["lights"]],
-            "problems": [l["problem"] for l in s["lights"] if l.get("problem")],
+            "problems": [l["problem"] for l in s["lights"] if l.get("problem") and l.get("ok") is False],
         }
 
     async def async_turn_on(self, **kwargs: Any) -> None:

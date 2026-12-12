@@ -11,6 +11,7 @@ import asyncio
 import base64
 import os
 import struct
+import time
 from typing import Any, Protocol
 
 
@@ -123,6 +124,17 @@ def twinkly_v3_packets(token: bytes, frame: bytes) -> list[bytes]:
     return out
 
 
+def twinkly_packets(version: int, token: bytes, frame: bytes, led_count: int) -> list[bytes]:
+    """Twinkly real-time UDP 7777 in the version the light's firmware takes: 1 for Gen I (token, LED
+    count, frame), 2 for Gen II before firmware 2.4.14 (token, a zero byte, frame), 3 since (fragments).
+    A light silently ignores frames in a version it doesn't take."""
+    if version == 1:
+        return [bytes([0x01]) + token + bytes([min(255, max(0, led_count))]) + frame]
+    if version == 2:
+        return [bytes([0x02]) + token + bytes([0x00]) + frame]
+    return twinkly_v3_packets(token, frame)
+
+
 def is_ipv4(host: str) -> bool:
     parts = host.split(".")
     return len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
@@ -196,14 +208,42 @@ class TwinklyLight(StrandLight):
     kind = "twinkly"
     port = 7777
     keepalive_seconds = 1.0  # a Twinkly takes one login at a time: win it back fast when another app signs in
+    # Two sign-ins by something else within two minutes: say so, as the light pauses each time.
+    takeover_window = 120.0
+    takeovers_to_report = 2
 
     def __init__(self, spec: dict[str, Any], frames: int):
-        super().__init__(spec, frames, int(spec.get("bytes_per_led", 3)))
+        bpl = int(spec.get("bytes_per_led", 3))
+        if bpl not in (3, 4):
+            raise ValueError(f"{spec.get('name')}: bytes_per_led must be 3 or 4")
+        super().__init__(spec, frames, bpl)
+        self.udp_version = int(spec.get("udp_version") or 3)
+        if self.udp_version not in (1, 2, 3):
+            raise ValueError(f"{self.name}: unknown Twinkly udp_version {self.udp_version}")
         self.token_text: str | None = None
         self.token: bytes | None = None
         self.restore_mode = "movie"
         self.first_check = True
         self.base = f"http://{self.http_host}/xled/v1"
+        self.takeovers: list[float] = []
+
+    def note_takeover(self, now: float) -> None:
+        """Our token was refused while we still held it: something else logged in to the light."""
+        self.takeovers = [t for t in self.takeovers if now - t <= self.takeover_window] + [now]
+
+    def looks_shared(self, now: float) -> bool:
+        return sum(1 for t in self.takeovers if now - t <= self.takeover_window) >= self.takeovers_to_report
+
+    def status(self) -> dict[str, Any]:
+        out = super().status()
+        if self.error is None and self.looks_shared(time.monotonic()):
+            # Still playing, so still ok: but say why it keeps pausing.
+            out["problem"] = (
+                f"Something else keeps signing in to {self.name}, such as Home Assistant's Twinkly "
+                f"integration. {self.name} pauses for a moment each time. Turn off that integration's "
+                "polling while shows play."
+            )
+        return out
 
     async def login(self, backend: Backend) -> None:
         challenge = base64.b64encode(os.urandom(32)).decode()
@@ -223,6 +263,7 @@ class TwinklyLight(StrandLight):
         except HttpStatusError as err:
             if err.status != 401:
                 raise
+            self.note_takeover(time.monotonic())
             self.token_text = None
             self.token = None
             await self.login(backend)
@@ -254,7 +295,7 @@ class TwinklyLight(StrandLight):
         token = self.token
         if token is None or len(token) != 8 or self.ip is None:
             return None
-        return twinkly_v3_packets(token, self.frame(index))
+        return twinkly_packets(self.udp_version, token, self.frame(index), self.led_count)
 
     async def stop(self, backend: Backend) -> None:
         # Stop the upkeep first, so it can't switch real-time back on after the restore.

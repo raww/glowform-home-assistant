@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import os
 import struct
 import time
 from typing import Any, Protocol
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class HttpStatusError(Exception):
@@ -151,6 +154,8 @@ class Light:
         self.name = str(spec.get("name") or spec.get("host") or spec.get("entity_id") or "Light")
         self.frames = frames
         self.error: str | None = None
+        # A frame that failed to go out on the last tick; cleared by the next one that does (#317).
+        self.frame_error: str | None = None
 
     async def start(self, backend: Backend) -> None:
         """Begin any upkeep the light needs while a show plays."""
@@ -159,7 +164,8 @@ class Light:
         """Hand the light back."""
 
     def status(self) -> dict[str, Any]:
-        return {"name": self.name, "kind": self.kind, "ok": self.error is None, "problem": self.error}
+        problem = self.error or self.frame_error
+        return {"name": self.name, "kind": self.kind, "ok": problem is None, "problem": problem}
 
 
 class StrandLight(Light):
@@ -236,7 +242,7 @@ class TwinklyLight(StrandLight):
 
     def status(self) -> dict[str, Any]:
         out = super().status()
-        if self.error is None and self.looks_shared(time.monotonic()):
+        if out["ok"] and self.looks_shared(time.monotonic()):
             # Still playing, so still ok: but say why it keeps pausing.
             out["problem"] = (
                 f"Something else keeps signing in to {self.name}, such as Home Assistant's Twinkly "
@@ -518,13 +524,34 @@ class Player:
             strands = [l for l in lights if isinstance(l, StrandLight)]
             lamps = [l for l in lights if isinstance(l, LampLight)]
             if strands:
-                self.tasks.append(asyncio.create_task(self._strand_loop(strands, fps, t0), name="glowform-strands"))
+                self.tasks.append(asyncio.create_task(
+                    self._keep_running("strands", lambda: self._strand_loop(strands, fps, t0)), name="glowform-strands"))
             if lamps:
-                self.tasks.append(asyncio.create_task(self._lamp_loop(lamps, fps, t0), name="glowform-lamps"))
+                self.tasks.append(asyncio.create_task(
+                    self._keep_running("lamps", lambda: self._lamp_loop(lamps, fps, t0)), name="glowform-lamps"))
 
     async def stop(self) -> None:
         async with self.lock:
             await self._stop_locked()
+
+    async def _keep_running(self, what: str, loop_factory) -> None:
+        """Runs a frame loop for as long as the show plays. If it ever fails, it starts again on the same
+        clock, rather than leave the switch on while the lights stop (#317). A loop that keeps failing
+        waits longer each time (up to 30 s) and only its first failure is logged in full."""
+        failures = 0
+        while True:
+            try:
+                await loop_factory()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                failures += 1
+                if failures == 1:
+                    _LOGGER.exception("The %s frame loop failed; starting it again", what)
+                elif failures % 20 == 0:
+                    _LOGGER.warning("The %s frame loop has failed %d times", what, failures)
+                await asyncio.sleep(min(30.0, 0.5 * 2 ** min(failures, 6)))
 
     async def _stop_locked(self) -> None:
         for task in self.tasks:
@@ -548,12 +575,16 @@ class Player:
         index = 0
         while True:
             for strand in strands:
-                packets = strand.packets(index)
-                if packets and strand.ip:
-                    try:
+                # One light's trouble never stops the others, or the show (#317).
+                try:
+                    packets = strand.packets(index)
+                    if packets and strand.ip:
                         self.backend.send_udp(strand.ip, strand.port, packets)
-                    except OSError as exc:
-                        strand.error = f"Not reaching {strand.name} ({exc.__class__.__name__})"
+                    strand.frame_error = None
+                except OSError as exc:
+                    strand.frame_error = f"Not reaching {strand.name} ({exc.__class__.__name__})"
+                except Exception as exc:  # noqa: BLE001
+                    strand.frame_error = f"Couldn't play {strand.name} ({exc.__class__.__name__})"
             # Stay on the wall clock: a slow tick skips ahead instead of drifting out of step.
             index = int((loop.time() - t0) / dt) + 1
             await asyncio.sleep(max(0.0, t0 + index * dt - loop.time()))
@@ -565,7 +596,13 @@ class Player:
             # Sample half a fade ahead, so each fade is centred on the moment it belongs to.
             index = int((loop.time() - t0 + transition / 2) * fps)
             for lamp in lamps:
-                call = lamp.service_call(index, transition)
+                # One lamp's trouble never stops the others (#317).
+                try:
+                    call = lamp.service_call(index, transition)
+                    lamp.frame_error = None
+                except Exception as exc:  # noqa: BLE001
+                    lamp.frame_error = f"Couldn't play {lamp.name} ({exc.__class__.__name__})"
+                    continue
                 if call is None:
                     continue
                 try:

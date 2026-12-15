@@ -295,3 +295,81 @@ async def test_pixel_controller_that_cannot_be_found_yet_is_tried_again():
     assert backend.tries == 3 and light.ip == "10.0.0.9" and light.error is None
     assert light.task.done()  # found, so it stops trying
     await light.stop(backend)
+
+
+async def test_a_light_that_throws_never_stops_the_show():
+    """One bad frame used to end the frame loop silently: the switch stayed on and the lights stopped (#317)."""
+    backend = FakeBackend()
+    player = Player(backend)
+    two = show(lamp=False)
+    await player.play(two)
+    tree, garland = player.lights
+    calls = {"n": 0}
+
+    def broken(index):
+        calls["n"] += 1
+        raise RuntimeError("bad frame")
+
+    tree.packets = broken
+    await asyncio.sleep(0.4)
+    assert calls["n"] >= 5  # still asked every tick
+    assert player.playing and player.tasks[0].done() is False
+    assert "Couldn't play Tree" in tree.status()["problem"]
+    assert any(u[1] == 4048 for u in backend.udp[-3:])  # the garland kept playing
+    await player.stop()
+
+
+async def test_a_failed_frame_loop_starts_again():
+    backend = FakeBackend()
+    player = Player(backend)
+    runs = {"n": 0}
+    real_loop = player._strand_loop
+
+    async def flaky(strands, fps, t0):
+        runs["n"] += 1
+        if runs["n"] == 1:
+            raise RuntimeError("boom")
+        await real_loop(strands, fps, t0)
+
+    player._strand_loop = flaky
+    await player.play(show(lamp=False))
+    await asyncio.sleep(1.3)  # the first retry waits a second
+    assert runs["n"] == 2 and player.playing
+    before = len(backend.udp)
+    await asyncio.sleep(0.2)
+    assert len(backend.udp) > before
+    await player.stop()
+    assert not player.playing
+
+
+async def test_a_lamp_that_throws_never_stops_the_other_lamps():
+    backend = FakeBackend()
+    player = Player(backend, lamp_hz=4.0)
+    two = show(lamp=True)
+    two["lights"] = [two["lights"][2], {**two["lights"][2], "name": "Other", "entity_id": "light.other"}]
+    await player.play(two)
+    bad = player.lights[0]
+
+    def broken(index, transition):
+        raise RuntimeError("bad colour")
+
+    bad.service_call = broken
+    await asyncio.sleep(0.6)
+    assert any(body["entity_id"] == "light.other" for _, body in backend.lamp_calls)
+    assert "Couldn't play Lamp" in bad.status()["problem"]
+    await player.stop()
+
+
+async def test_a_frame_error_clears_once_frames_go_out_again():
+    backend = FakeBackend()
+    player = Player(backend)
+    await player.play(show(lamp=False))
+    garland = player.lights[1]
+    real = garland.packets
+    garland.packets = lambda index: (_ for _ in ()).throw(RuntimeError("once"))
+    await asyncio.sleep(0.15)
+    assert garland.status()["ok"] is False
+    garland.packets = real
+    await asyncio.sleep(0.15)
+    assert garland.status()["ok"] is True
+    await player.stop()

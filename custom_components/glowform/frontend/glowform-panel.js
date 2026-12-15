@@ -61,6 +61,17 @@ class GlowformPanel extends HTMLElement {
     const shows = s?.shows || [];
     const lights = s?.lights || [];
     const problems = lights.filter((l) => l.ok === false);
+    // What stopped the last show and when (#317), so one that ended overnight can be explained.
+    const stop = !playing && s?.last_stop;
+    const stopAt = stop?.at ? new Date(stop.at) : null;
+    // The weekday alone only within the last six days; older stops say the date too.
+    const recent = stopAt && Date.now() - stopAt.getTime() < 6 * 86400000;
+    const stopWhen = stopAt && !isNaN(stopAt)
+      ? stopAt.toLocaleString([], recent ? { weekday: "short", hour: "2-digit", minute: "2-digit" }
+          : { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+    const stopLine = stop
+      ? esc([stop.show ? `${stop.show} stopped` : "Stopped", stopWhen, stop.by ? `by ${stop.by}` : ""].filter(Boolean).join(" ")
+          + (stop.reason ? `: ${stop.reason}` : "")) : "";
 
     const lightRows = lights.length
       ? lights.map((l) => {
@@ -124,6 +135,7 @@ class GlowformPanel extends HTMLElement {
               <div class="muted">${playing ? "Playing now" : s ? "Stopped" : "Loading…"}</div>
               <div class="big">${esc(s?.effect || s?.show || "No show yet")}</div>
               <div class="muted">${esc(s?.room || "")}${problems.length ? ` · ${problems.length} light${problems.length === 1 ? "" : "s"} not reached` : ""}</div>
+              ${stopLine ? `<div class="muted">${stopLine}</div>` : ""}
             </div>
             ${s?.current ? (playing
               ? `<button class="stop" data-stop ${this._busy ? "disabled" : ""}>Stop</button>`
@@ -138,7 +150,7 @@ class GlowformPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll("[data-play]").forEach((b) =>
       b.addEventListener("click", () => this._act("POST", "glowform/play", { show: b.dataset.play })));
     this.shadowRoot.querySelectorAll("[data-stop]").forEach((b) =>
-      b.addEventListener("click", () => this._act("POST", "glowform/stop", {})));
+      b.addEventListener("click", () => this._act("POST", "glowform/stop", { from: "Glowform panel", reason: "Stop pressed" })));
     this.shadowRoot.querySelectorAll("[data-delete]").forEach((b) =>
       b.addEventListener("click", () => this._act("DELETE", `glowform/shows/${encodeURIComponent(b.dataset.delete)}`)));
   }

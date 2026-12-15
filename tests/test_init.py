@@ -78,7 +78,11 @@ async def test_app_saves_and_plays_a_show(hass: HomeAssistant, hass_client):
     assert (await (await client.get("/api/glowform/status")).json())["effect"] == "Candle"
 
     await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.glowform_show"}, blocking=True)
-    assert hass.states.get("switch.glowform_show").state == "off"
+    switch = hass.states.get("switch.glowform_show")
+    assert switch.state == "off"
+    # What stopped it is kept in the switch's history (#317).
+    assert switch.attributes["stopped_by"].startswith("Glowform Show switch")
+    assert switch.attributes["stopped_at"]
 
     # Saving the same room and effect again replaces it rather than adding another.
     await client.post("/api/glowform/show", json={**lamp_show("Candle"), "play": False})
@@ -119,3 +123,40 @@ async def test_needs_a_home_assistant_login(hass: HomeAssistant, aiohttp_client,
 async def test_panel_is_in_the_sidebar(hass: HomeAssistant):
     await setup(hass)
     assert "glowform" in hass.data["frontend_panels"]
+
+
+async def test_a_stop_says_who_and_why(hass: HomeAssistant, hass_client):
+    """A show that ends while nobody watches can be traced: the app or panel says why, the hub keeps it (#317)."""
+    hass.services.async_register("light", "turn_on", lambda call: None)
+    hass.services.async_register("light", "turn_off", lambda call: None)
+    entry = await setup(hass)
+    client = await hass_client()
+    await client.post("/api/glowform/show", json=lamp_show("Snow Drift"))
+
+    resp = await client.post("/api/glowform/stop", json={"from": "Glowform app", "reason": "Scanning a light"})
+    body = await resp.json()
+    assert body["playing"] is False
+    stop = body["last_stop"]
+    assert stop["by"].startswith("Glowform app") and stop["reason"] == "Scanning a light"
+    assert stop["show"] == "Snow Drift · Living Room" and stop["at"]
+    switch = hass.states.get("switch.glowform_show")
+    assert switch.attributes["stop_reason"] == "Scanning a light"
+
+    # Control characters never reach the log or the record.
+    await client.post("/api/glowform/play", json={})
+    resp = await client.post("/api/glowform/stop", json={"from": "Glowform app", "reason": "Scanning\nfake line"})
+    assert (await resp.json())["last_stop"]["reason"] == "Scanning fake line"
+    await client.post("/api/glowform/play", json={})
+    await hass.async_block_till_done()
+    assert hass.states.get("switch.glowform_show").attributes["stop_reason"] is None  # playing: no stop shown
+    await client.post("/api/glowform/stop", json={"from": "Glowform app", "reason": "Scanning a light"})
+
+    # Stopping again when nothing plays leaves the record alone; older apps send an empty body.
+    resp = await client.post("/api/glowform/stop", data=b"")
+    assert (await resp.json())["last_stop"]["reason"] == "Scanning a light"
+
+    # It survives a restart of the integration.
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    body = await (await client.get("/api/glowform/status")).json()
+    assert body["last_stop"]["reason"] == "Scanning a light"

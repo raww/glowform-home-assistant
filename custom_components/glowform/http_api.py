@@ -102,7 +102,20 @@ class PlayView(HomeAssistantView):
         return web.json_response(hub.status())
 
 
+def _caller(request: web.Request, body: dict[str, Any]) -> str:
+    """Who is stopping the show: what the caller says it is ("Glowform app", "Glowform panel"), else its
+    browser or client name, with the Home Assistant user it signed in as."""
+    source = str(body.get("from") or "").strip()[:40]
+    if not source:
+        agent = request.headers.get("User-Agent", "")
+        source = "Glowform app" if "LumenMap" in agent or "Glowform" in agent else (agent.split(" ")[0][:40] or "Unknown")
+    user = request.get(KEY_HASS_USER)
+    return f"{source} ({user.name})" if user is not None and user.name else source
+
+
 class StopView(HomeAssistantView):
+    """Stop the show. The body may say why: `{"from": "Glowform app", "reason": "Scanning a light"}`."""
+
     url = "/api/glowform/stop"
     name = "api:glowform:stop"
 
@@ -110,7 +123,10 @@ class StopView(HomeAssistantView):
         hub = _hub(request)
         if hub is None:
             return _not_set_up()
-        await hub.stop()
+        body = await _json_body(request)
+        if isinstance(body, web.Response):
+            body = {}
+        await hub.stop(by=_caller(request, body), reason=str(body.get("reason") or "").strip())
         return web.json_response(hub.status())
 
 
@@ -124,7 +140,7 @@ class DeleteShowView(HomeAssistantView):
             return _not_set_up()
         if (refused := _admin_only(request)) is not None:
             return refused
-        await hub.delete(show_id)
+        await hub.delete(show_id, by=_caller(request, {}))
         return web.json_response(hub.status())
 
 

@@ -1,7 +1,7 @@
 """Constants for the Glowform integration."""
 
 DOMAIN = "glowform"
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 SIGNAL_UPDATE = "glowform_update"
 PANEL_URL = "glowform"
 STATIC_URL = "/glowform_static"

@@ -44,9 +44,9 @@ class ShowLibrary:
         except (OSError, ValueError):
             return {}
 
-    def save_state(self, current: str | None, playing: bool) -> None:
+    def save_state(self, current: str | None, playing: bool, last_stop: dict[str, Any] | None = None) -> None:
         self.ensure()
-        self.state_path.write_text(json.dumps({"current": current, "playing": playing}))
+        self.state_path.write_text(json.dumps({"current": current, "playing": playing, "last_stop": last_stop}))
 
     def save(self, show: dict[str, Any], keep: str | None = None) -> str:
         """Stores a show and returns its id. Drops the oldest shows past `MAX_SHOWS` (never `keep`)."""

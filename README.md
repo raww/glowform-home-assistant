@@ -19,10 +19,10 @@ sign-in, so there's no port to open, nothing to find on the network and no extra
 
    [![Open your Home Assistant and add Glowform.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=glowform)
 
-4. **Open the Glowform app** (signed in to Home Assistant under Lights → Home Assistant). It finds
+4. **Open the Glowform app** (signed in to Home Assistant under Lights → Controllers). It finds
    Glowform by itself. On Effects, pick a room, choose an effect and tap **Save**.
 
-The app's Glowform Hub page (Lights → Home Assistant → Glowform Hub) shows the same steps and ticks
+The app's Controllers page (Lights → Controllers) shows the same steps and ticks
 them off as you go.
 
 ## What you get

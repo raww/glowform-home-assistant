@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3
+- Says what stopped the last show and when: the Glowform panel and app show "Stopped … by …", and `switch.glowform_show` carries `stopped_at`, `stopped_by` and `stop_reason`, so Home Assistant's history explains a show that ended overnight. The app sends why it stopped one (a scan, an effect on the phone, Colour & Brightness…).
+- A light whose frame fails no longer ends the show for every light, and the frame loop starts again by itself if it ever fails, instead of leaving the switch on while the lights stop.
+
 ## 0.4.2
 - Older Twinkly firmware plays shows: Gen I sets and Gen II sets before firmware 2.4.14 get the real-time frames they take (the app now asks each light which it takes). Shows saved by older apps keep working as before.
 - The panel says when something else keeps signing in to a Twinkly set (such as Home Assistant's own Twinkly integration), since the set pauses each time.

@@ -13,6 +13,7 @@ import aiohttp
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util import dt as dt_util
 
 from .const import LAMP_UPDATES_PER_SECOND, SIGNAL_UPDATE, VERSION
 from .engine import HttpStatusError, Player, build_lights
@@ -77,11 +78,15 @@ class GlowformHub:
         self.player = Player(self.backend, LAMP_UPDATES_PER_SECOND)
         self.shows: list[dict[str, Any]] = []
         self.current: str | None = None
+        # The last time a playing show was stopped, by what and why (#317): a show that ends overnight
+        # can then be explained, from the panel, the app, or the switch's history in Home Assistant.
+        self.last_stop: dict[str, Any] | None = None
 
     async def async_start(self) -> None:
         await self.hass.async_add_executor_job(self.library.ensure)
         self.shows = await self.hass.async_add_executor_job(self.library.list)
         state = await self.hass.async_add_executor_job(self.library.load_state)
+        self.last_stop = state.get("last_stop") if isinstance(state.get("last_stop"), dict) else None
         self.current = state.get("current") if any(s["id"] == state.get("current") for s in self.shows) else None
         if self.current is None and self.shows:
             self.current = self.shows[0]["id"]
@@ -91,6 +96,11 @@ class GlowformHub:
                 _LOGGER.info("Resumed %s", self.current)
             except Exception as exc:  # a light gone, a bad file: start idle rather than fail setup
                 _LOGGER.warning("Couldn't resume the last show: %s", exc)
+                self._record_stop("Home Assistant restart", f"Couldn't play it again ({exc})")
+                try:  # still marked playing, so the next restart tries again
+                    await self._save_state(playing=True)
+                except Exception as save_exc:  # noqa: BLE001
+                    _LOGGER.warning("Couldn't save Glowform's state: %s", save_exc)
 
     async def async_stop(self) -> None:
         """Home Assistant is stopping or the integration unloads: hand the lights back, remember playing."""
@@ -125,14 +135,36 @@ class GlowformHub:
         await self._save_state()
         self._notify()
 
-    async def stop(self) -> None:
+    async def stop(self, by: str = "", reason: str = "") -> None:
+        """Stops the show. `by` is what asked (the app, the panel, the switch) and `reason` why, kept as
+        `last_stop` and logged, so a show that ends while nobody is watching can be traced."""
+        was_playing = self.player.playing
         await self.player.stop()
+        if was_playing:
+            self._record_stop(by, reason)
         await self._save_state()
         self._notify()
 
-    async def delete(self, sid: str) -> None:
+    def _record_stop(self, by: str, reason: str) -> None:
+        meta = self.current_meta()
+        title = display_name(meta) if meta else None
+
+        def clean(text: str, limit: int) -> str:  # one line of plain text: it is logged and shown
+            return "".join(c if c.isprintable() else " " for c in text).strip()[:limit]
+
+        self.last_stop = {
+            "at": dt_util.utcnow().isoformat(timespec="seconds"),
+            "by": clean(by, 80) or "Unknown",
+            "reason": clean(reason or "", 160) or None,
+            "show": title,
+        }
+        _LOGGER.info("Stopped %s: %s%s", title or "the show", self.last_stop["by"],
+                     f" ({self.last_stop['reason']})" if self.last_stop["reason"] else "")
+
+    async def delete(self, sid: str, by: str = "") -> None:
         if sid == self.current and self.player.playing:
             await self.player.stop()
+            self._record_stop(by, "Show deleted")
         await self.hass.async_add_executor_job(self.library.delete, sid)
         self.shows = await self.hass.async_add_executor_job(self.library.list)
         if sid == self.current:
@@ -140,8 +172,10 @@ class GlowformHub:
         await self._save_state()
         self._notify()
 
-    async def _save_state(self) -> None:
-        await self.hass.async_add_executor_job(self.library.save_state, self.current, self.player.playing)
+    async def _save_state(self, playing: bool | None = None) -> None:
+        await self.hass.async_add_executor_job(
+            self.library.save_state, self.current, self.player.playing if playing is None else playing, self.last_stop
+        )
 
     def _notify(self) -> None:
         async_dispatcher_send(self.hass, SIGNAL_UPDATE)
@@ -166,4 +200,5 @@ class GlowformHub:
             "room": meta.get("room"),
             "lights": lights,
             "shows": self.shows,
+            "last_stop": self.last_stop,
         }

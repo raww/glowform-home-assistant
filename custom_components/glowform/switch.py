@@ -28,11 +28,16 @@ class GlowformShowSwitch(GlowformEntity, SwitchEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         s = self.hub.status()
+        stop = (s["last_stop"] or {}) if not s["playing"] else {}
         return {
             "show": s["title"],
             "room": s["room"],
             "lights": [l["name"] for l in s["lights"]],
             "problems": [l["problem"] for l in s["lights"] if l.get("problem") and l.get("ok") is False],
+            # Recorded in Home Assistant's history with each change, so an "off" says what stopped it.
+            "stopped_at": stop.get("at"),
+            "stopped_by": stop.get("by"),
+            "stop_reason": stop.get("reason"),
         }
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -42,4 +47,11 @@ class GlowformShowSwitch(GlowformEntity, SwitchEntity):
             raise HomeAssistantError(str(exc)) from exc
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.hub.stop()
+        by = "Glowform Show switch"
+        user_id = self._context.user_id if self._context else None
+        user = await self.hass.auth.async_get_user(user_id) if user_id else None
+        if user is not None and user.name:
+            by += f" ({user.name})"
+        elif self._context and self._context.parent_id:
+            by += " (an automation or script)"
+        await self.hub.stop(by=by)
